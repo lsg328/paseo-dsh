@@ -455,7 +455,7 @@ class DshConnection implements ProviderConnection {
 export function createDshProvider(): ProviderRegistration {
   return {
     id: PROVIDER_ID,
-    label: "DeepSeek Harness (native)",
+    label: "DeepSeek Harness",
     icon: "icon.svg",
     async connect(request) {
       const capabilities = negotiateProviderCapabilities(request.capabilities, CAPABILITIES);
