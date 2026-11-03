@@ -227,6 +227,13 @@ export class PaseoHarnessServer {
      */
     this.mcpServers = [];
 
+    /**
+     * Extra system prompt Paseo appends to every agent (its "System prompt"
+     * setting). Registered as an agent-scoped section so it disposes with the
+     * agent and never leaks into another session.
+     */
+    this.systemPrompt = undefined;
+
     /** sessionId -> { selection, dispose } for live per-agent model control. */
     this.controls = new Map();
     /** sessionId -> { handle } for agents this server owns. */
@@ -322,6 +329,10 @@ export class PaseoHarnessServer {
     this.reasoningEffort = reasoningEffort;
     this.maxTokens = params.maxTokens;
     this.mcpServers = toMcpClientConfigs(params.mcpServers);
+    this.systemPrompt =
+      typeof params.systemPrompt === 'string' && params.systemPrompt.trim() !== ''
+        ? params.systemPrompt
+        : undefined;
     this.initialized = true;
     return {
       serverInfo: { name: 'deepseek-harness-paseo-bridge', version: '0.1.0' },
@@ -996,11 +1007,29 @@ export class PaseoHarnessServer {
       }
     };
 
+    // Paseo's "append system prompt" setting belongs after every first-party
+    // section, next to the deployment persona suffix, and is registered per
+    // agent so it disposes with that agent. `interpolate: false` keeps literal
+    // `{{...}}` text from being resolved against prompt variables.
+    const appendSystemPrompt = (agentCtx) => {
+      if (this.systemPrompt === undefined) return;
+      const text = this.systemPrompt;
+      agentCtx.inject(['systemPrompt'], (inner) => {
+        inner.systemPrompt.section({
+          name: 'paseo:append-system-prompt',
+          order: inner.systemPrompt.getSectionOrder('DEPLOYMENT_PERSONA_SUFFIX') + 1,
+          interpolate: false,
+          text,
+        });
+      });
+    };
+
     const presets = this.ctx.get('agentPresets');
     let agentPreset;
     let composedPreset;
     let setup = async (agentCtx) => {
       installSelection(agentCtx);
+      appendSystemPrompt(agentCtx);
       await mountMcpServers(agentCtx);
     };
     if (presets !== undefined) {
@@ -1010,6 +1039,7 @@ export class PaseoHarnessServer {
       setup = async (agentCtx) => {
         installSelection(agentCtx);
         await presets.mount(agentCtx, resolvedId);
+        appendSystemPrompt(agentCtx);
         await mountMcpServers(agentCtx);
       };
     }
@@ -1037,6 +1067,7 @@ export class PaseoHarnessServer {
       // one so its projected composition stays consistent.
       let resumeSetup = async (agentCtx) => {
         installSelection(agentCtx);
+        appendSystemPrompt(agentCtx);
         await mountMcpServers(agentCtx);
       };
       if (presets !== undefined) {
@@ -1052,6 +1083,7 @@ export class PaseoHarnessServer {
         resumeSetup = async (agentCtx) => {
           installSelection(agentCtx);
           await presets.mount(agentCtx, resolvedId);
+          appendSystemPrompt(agentCtx);
           await mountMcpServers(agentCtx);
         };
       }

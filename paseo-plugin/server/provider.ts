@@ -355,6 +355,9 @@ class DshConnection implements ProviderConnection {
       ...(config.mcpServers !== undefined && Object.keys(config.mcpServers).length > 0
         ? { mcpServers: config.mcpServers }
         : {}),
+      ...(config.systemPrompt === undefined || config.systemPrompt.trim() === ""
+        ? {}
+        : { systemPrompt: config.systemPrompt }),
       models: display.models,
       thinkingOptions: display.thinkingOptions,
       emit: (event) => this.#emit(event),

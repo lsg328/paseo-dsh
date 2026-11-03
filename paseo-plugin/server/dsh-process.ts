@@ -142,6 +142,8 @@ export interface DshProcessOptions extends DshProcessHandlers {
    * mounted on the agent during `createSession`, not written to the profile.
    */
   mcpServers?: Readonly<Record<string, unknown>>;
+  /** Extra system prompt Paseo appends to every agent, if any. */
+  systemPrompt?: string;
   /**
    * Whether `start()` pins a route with `initialize`. Catalog reads skip it,
    * because `paseo/catalog` needs no agent and a bad route must not hide the
@@ -287,6 +289,7 @@ export class DshProcess {
         ? {}
         : { reasoningEffort: this.#options.route.reasoningEffort }),
       ...(this.#options.mcpServers === undefined ? {} : { mcpServers: this.#options.mcpServers }),
+      ...(this.#options.systemPrompt === undefined ? {} : { systemPrompt: this.#options.systemPrompt }),
     });
   }
 

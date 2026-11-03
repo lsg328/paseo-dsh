@@ -66,6 +66,8 @@ export interface DshSessionOptions {
   models: ProviderModel[];
   /** MCP servers Paseo injected for this session; mounted on the agent by DSH. */
   mcpServers?: Readonly<Record<string, unknown>>;
+  /** Paseo's append-to-all-agents system prompt, registered as a prompt section. */
+  systemPrompt?: string;
   /** Thinking options the catalog advertises. */
   thinkingOptions: ProviderThinkingOption[];
   emit(event: ProviderEvent): void;
@@ -204,6 +206,7 @@ export class DshSession {
       sessionId: this.#dshSessionId,
       ...(this.#options.initialPreset === undefined ? {} : { preset: this.#options.initialPreset }),
       ...(this.#options.mcpServers === undefined ? {} : { mcpServers: this.#options.mcpServers }),
+      ...(this.#options.systemPrompt === undefined ? {} : { systemPrompt: this.#options.systemPrompt }),
       env: this.#options.env,
       onEvent: (payload) => this.#onSessionEvent(payload),
       onAssistantStream: (frame) => this.#onAssistantStream(frame),
