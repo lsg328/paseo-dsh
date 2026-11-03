@@ -144,16 +144,49 @@ export interface DshProcessOptions extends DshProcessHandlers {
   initializeRoute?: boolean;
 }
 
+// LOCAL PATCH (Windows support, not yet upstream): the DSH CLI ships as
+// `dsh.cmd` on win32, and CreateProcess only appends `.exe` to a bare name, so
+// `spawn("dsh")` fails with ENOENT no matter what PATH says. Prefer an explicit
+// `.exe` shim under the user's DSH home; `resolveBinary()` then falls back to
+// PATH for macOS and Linux.
+const WINDOWS_CANDIDATES =
+  process.platform === "win32"
+    ? [
+        `${process.env.USERPROFILE ?? ""}\\.dsh\\bin\\dsh.exe`,
+        `${process.env.USERPROFILE ?? ""}\\.dsh\\bin\\dsh.cmd`,
+      ]
+    : [];
+
 const BINARY_CANDIDATES = [
   process.env.DSH_BINARY,
+  ...WINDOWS_CANDIDATES,
   "dsh",
   `${process.env.HOME ?? ""}/.local/bin/dsh`,
 ].filter((value): value is string => typeof value === "string" && value.length > 0);
 
+/** True for a path this process must reach through a shell on win32. */
+function needsCommandShell(binary: string): boolean {
+  return process.platform === "win32" && /\.(cmd|bat)$/i.test(binary);
+}
+
+/**
+ * Quote a `.cmd` launch for `cmd.exe /d /s /c`. The whole line is wrapped so
+ * `/s` strips exactly that outer pair, and `windowsVerbatimArguments` keeps
+ * Node from re-escaping the inner quotes.
+ */
+function commandShellArgs(binary: string, args: string[]): string[] {
+  const quoted = [`"${binary}"`, ...args.map((arg) => `"${arg}"`)].join(" ");
+  return ["/d", "/s", "/c", `"${quoted}"`];
+}
+
 function resolveBinary(): string {
   for (const candidate of BINARY_CANDIDATES) {
-    if (candidate.includes("/") && existsSync(candidate)) return candidate;
-    if (!candidate.includes("/")) return candidate;
+    // A path from any platform has a separator; a bare name is left to PATH.
+    if (candidate.includes("/") || candidate.includes("\\")) {
+      if (existsSync(candidate)) return candidate;
+      continue;
+    }
+    return candidate;
   }
   return "dsh";
 }
@@ -191,11 +224,21 @@ export class DshProcess {
   }
 
   async #start(): Promise<void> {
-    const child = spawn(resolveBinary(), ["--profile", process.env.DSH_PASEO_PROFILE ?? "paseo"], {
+    const binary = resolveBinary();
+    const launchArgs = ["--profile", process.env.DSH_PASEO_PROFILE ?? "paseo"];
+    const spawnOptions = {
       cwd: this.#options.cwd,
-      stdio: ["pipe", "pipe", "pipe"],
+      stdio: ["pipe", "pipe", "pipe"] as ["pipe", "pipe", "pipe"],
       env: { ...process.env, ...this.#options.env },
-    });
+    };
+    // LOCAL PATCH (Windows support, not yet upstream): `.cmd` cannot be spawned
+    // directly, so route it through the command interpreter.
+    const child = needsCommandShell(binary)
+      ? spawn(process.env.ComSpec ?? "cmd.exe", commandShellArgs(binary, launchArgs), {
+          ...spawnOptions,
+          windowsVerbatimArguments: true,
+        })
+      : spawn(binary, launchArgs, spawnOptions);
     this.#child = child;
 
     child.stdout.setEncoding("utf8");
