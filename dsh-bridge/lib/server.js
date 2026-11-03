@@ -18,6 +18,56 @@ import { brandString } from '@deepseek-ai/dsh-brand';
 import { createUserMessage, ReasoningEffortId } from '@deepseek-ai/dsh-llm';
 import { admitEncodedImages } from '@deepseek-ai/dsh-attachment';
 import { installModelSelection } from '@deepseek-ai/dsh-agent';
+import * as mcpClient from '@deepseek-ai/dsh-mcp-client';
+
+/**
+ * Paseo injects its own MCP server into every agent it starts (the "Paseo
+ * tools" toggle): worktrees, agent management and plans. The profile itself
+ * carries no MCP config and the server describes one agent's scope, so the
+ * bridge mounts `dsh-mcp-client` on the agent's own context instead — that
+ * plugin reserves `serverName` per scope, so the same namespace may exist in
+ * several agents without colliding.
+ *
+ * Paseo's transport names do not match DSH's: `http` and `sse` both map onto
+ * DSH's Streamable HTTP client, and `stdio` passes through. An `sse`-only
+ * endpoint would need an SSE transport DSH does not ship, so it is reported and
+ * skipped rather than silently ignored.
+ *
+ * @param value - `mcpServers` as Paseo sends it (name -> server config).
+ * @returns DSH `dsh-mcp-client` configs, in a stable order.
+ */
+function toMcpClientConfigs(value) {
+  if (typeof value !== 'object' || value === null) return [];
+  const configs = [];
+  for (const [rawName, server] of Object.entries(value)) {
+    if (typeof server !== 'object' || server === null) continue;
+    const serverName = String(rawName).replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 32) || 'paseo';
+    if (server.type === 'stdio' && typeof server.command === 'string') {
+      const env = {};
+      if (typeof server.env === 'object' && server.env !== null) {
+        for (const [key, entry] of Object.entries(server.env)) env[key] = String(entry);
+      }
+      configs.push({
+        transport: 'stdio',
+        serverName,
+        command: server.command,
+        args: Array.isArray(server.args) ? server.args.map(String) : [],
+        env,
+      });
+      continue;
+    }
+    if ((server.type === 'http' || server.type === 'sse') && typeof server.url === 'string') {
+      const headers = {};
+      if (typeof server.headers === 'object' && server.headers !== null) {
+        for (const [key, entry] of Object.entries(server.headers)) headers[key] = String(entry);
+      }
+      configs.push({ transport: 'streamable-http', serverName, url: server.url, headers });
+      continue;
+    }
+    process.stderr.write(`[bridge] mcp server "${serverName}" has an unsupported shape and was skipped\n`);
+  }
+  return configs;
+}
 
 function encodedImage(block) {
   return block.type === 'image' && 'data' in block;
@@ -170,6 +220,13 @@ export class PaseoHarnessServer {
      */
     this.pendingPresets = new Map();
 
+    /**
+     * MCP servers Paseo asked for in `initialize`. Mounted per agent during
+     * `createSession`, because DSH scopes an MCP server to an agent rather than
+     * to the profile.
+     */
+    this.mcpServers = [];
+
     /** sessionId -> { selection, dispose } for live per-agent model control. */
     this.controls = new Map();
     /** sessionId -> { handle } for agents this server owns. */
@@ -264,6 +321,7 @@ export class PaseoHarnessServer {
     this.model = model;
     this.reasoningEffort = reasoningEffort;
     this.maxTokens = params.maxTokens;
+    this.mcpServers = toMcpClientConfigs(params.mcpServers);
     this.initialized = true;
     return {
       serverInfo: { name: 'deepseek-harness-paseo-bridge', version: '0.1.0' },
@@ -921,17 +979,38 @@ export class PaseoHarnessServer {
     // like api-session-controller's composeAgent. Without a preset registry in
     // the profile this is skipped and the session composes at the host plane as
     // before, so preset support stays opt-in.
+    // Paseo's injected MCP servers are per agent in DSH, so each one is mounted
+    // on the agent's own context during setup: `dsh-mcp-client` reserves its
+    // `serverName` per scope, and the fiber dies with the agent.
+    const mountMcpServers = async (agentCtx) => {
+      for (const config of this.mcpServers) {
+        try {
+          await agentCtx.plugin(mcpClient, config);
+        } catch (error) {
+          // A dead MCP endpoint must not take the whole agent down: the toggle
+          // is Paseo-side convenience, not a requirement for the session.
+          process.stderr.write(
+            `[bridge] mcp server "${config.serverName}" could not be mounted: ${String(error?.message ?? error)}\n`,
+          );
+        }
+      }
+    };
+
     const presets = this.ctx.get('agentPresets');
     let agentPreset;
     let composedPreset;
-    let setup = installSelection;
+    let setup = async (agentCtx) => {
+      installSelection(agentCtx);
+      await mountMcpServers(agentCtx);
+    };
     if (presets !== undefined) {
       const resolvedId = (await presets.resolve(this.pendingPresets.get(sessionId))).id;
       agentPreset = resolvedId;
       composedPreset = resolvedId;
-      setup = async (agentCtx, agent) => {
+      setup = async (agentCtx) => {
         installSelection(agentCtx);
         await presets.mount(agentCtx, resolvedId);
+        await mountMcpServers(agentCtx);
       };
     }
 
@@ -956,7 +1035,10 @@ export class PaseoHarnessServer {
       if (!/already exists/i.test(String(error?.message ?? error))) throw error;
       // A resumed session keeps the preset it was created with; re-mount the same
       // one so its projected composition stays consistent.
-      let resumeSetup = installSelection;
+      let resumeSetup = async (agentCtx) => {
+        installSelection(agentCtx);
+        await mountMcpServers(agentCtx);
+      };
       if (presets !== undefined) {
         const session = this.ctx.get('sessions')?.get(brandString(sessionId));
         let storedPreset;
@@ -970,6 +1052,7 @@ export class PaseoHarnessServer {
         resumeSetup = async (agentCtx) => {
           installSelection(agentCtx);
           await presets.mount(agentCtx, resolvedId);
+          await mountMcpServers(agentCtx);
         };
       }
       handle = await this.ctx.agents.resume({

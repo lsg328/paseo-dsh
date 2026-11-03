@@ -137,6 +137,12 @@ export interface DshProcessOptions extends DshProcessHandlers {
   /** Extra environment for the child; merged over the daemon's environment. */
   env?: Record<string, string>;
   /**
+   * MCP servers Paseo injected for this session (its own "Paseo tools" server,
+   * plus any per-agent servers). DSH scopes these to one agent, so they are
+   * mounted on the agent during `createSession`, not written to the profile.
+   */
+  mcpServers?: Readonly<Record<string, unknown>>;
+  /**
    * Whether `start()` pins a route with `initialize`. Catalog reads skip it,
    * because `paseo/catalog` needs no agent and a bad route must not hide the
    * model list that would let the user pick a good one.
@@ -280,6 +286,7 @@ export class DshProcess {
       ...(this.#options.route.reasoningEffort === undefined
         ? {}
         : { reasoningEffort: this.#options.route.reasoningEffort }),
+      ...(this.#options.mcpServers === undefined ? {} : { mcpServers: this.#options.mcpServers }),
     });
   }
 

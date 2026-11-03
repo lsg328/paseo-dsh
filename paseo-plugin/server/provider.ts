@@ -352,6 +352,9 @@ class DshConnection implements ProviderConnection {
       route,
       mode: config.mode ?? "build",
       ...(initialPreset === undefined ? {} : { initialPreset }),
+      ...(config.mcpServers !== undefined && Object.keys(config.mcpServers).length > 0
+        ? { mcpServers: config.mcpServers }
+        : {}),
       models: display.models,
       thinkingOptions: display.thinkingOptions,
       emit: (event) => this.#emit(event),
