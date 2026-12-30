@@ -25,6 +25,18 @@
  * The type errors tsc prints under `--moduleResolution node` are expected; the
  * emitted JavaScript is what runs.
  */
+// Track only runtimes spawned by this test, independent of other Paseo agents.
+const cp = require("node:child_process");
+const spawn = cp.spawn;
+const runtimes = new Set();
+cp.spawn = function (...args) {
+  const child = spawn.apply(this, args);
+  if (args[2]?.stdio?.[0] === "pipe") {
+    runtimes.add(child);
+    child.once("exit", () => runtimes.delete(child));
+  }
+  return child;
+};
 const plugin = require("./index.server.js").default;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -466,7 +478,33 @@ const check = (name, pass, detail) => {
     JSON.stringify(reopenedUsage?.usage ?? {}),
   );
 
+  check("history replay releases its runtime", runtimes.size === 0);
+  const changes = ["wake-a", "wake-b"];
+  await Promise.all(changes.map((requestId) =>
+    conn.send({ type: "session.configure", sessionId, requestId, changes: { mode: "build" } }),
+  ));
+  check("concurrent configuration restores exactly one runtime",
+    runtimes.size === 1 && changes.every((id) =>
+      events.some((e) => e.type === "request.completed" && e.requestId === id)));
+  await conn.send({
+    type: "session.open", requestId: "duplicate", sessionId,
+    config: { cwd: process.cwd(), mode: "build" },
+  });
+  check("duplicate open preserves the existing session",
+    runtimes.size === 1 && events.some((e) => e.type === "request.failed" && e.requestId === "duplicate"));
+  // A stale provider handle can be read repeatedly by history indexers.
+  for (const requestId of ["missing-route", "missing-route-retry"]) {
+    await conn.send({
+      type: "session.open", requestId, sessionId: sessionId + "-invalid",
+      config: { cwd: process.cwd(), model: "nonexistent-test-adapter/test-model" },
+      history: "replay",
+    });
+    check(requestId + " releases the failed runtime and allows retry",
+      runtimes.size === 1 && events.some((e) => e.type === "request.failed" &&
+        e.requestId === requestId && e.error.message.includes("nonexistent-test-adapter")));
+  }
   await conn.close();
+  check("provider close releases the restored runtime", runtimes.size === 0);
 
   const failedCount = results.filter((r) => !r.pass).length;
   console.log(`\n  ${results.length - failedCount}/${results.length} passed`);

@@ -107,6 +107,38 @@ export class DshSession {
   readonly #options: DshSessionOptions;
   readonly #timeline = new TimelineBuilder();
   #process: DshProcess | undefined;
+  #waking: Promise<void> | undefined;
+
+  // A history reader may never send a prompt or close the session.
+  async releaseReplay(): Promise<void> {
+    const runtime = this.#process;
+    this.#process = undefined;
+    clearTimeout(this.#usageRefreshTimer);
+    await runtime?.shutdown();
+  }
+
+  async ensureRuntime(): Promise<void> {
+    if (this.#closed) throw new Error("Session closed");
+    if (this.#waking) return this.#waking;
+    if (this.#process) return;
+    this.#waking = this.#resume().finally(() => { this.#waking = undefined; });
+    return this.#waking;
+  }
+
+  async #resume(): Promise<void> {
+    const permission = this.#permission;
+    try {
+      await this.open();
+      if (permission) {
+        await this.loadPermission();
+        await this.configure({ settings: { permission } });
+      }
+    } catch (error) {
+      this.#permission = permission;
+      await this.releaseReplay();
+      throw error;
+    }
+  }
   #route: DshRoute;
   #mode: string;
   #thinkingOption: string | undefined;
@@ -214,7 +246,7 @@ export class DshSession {
       onQuestion: (request) => this.#onQuestion(request),
       onLog: (line) => this.#options.log(line),
       onExit: (code, signal) => {
-        if (this.#closed) return;
+        if (this.#closed || this.#process !== process) return;
         this.#closed = true;
         clearTimeout(this.#usageRefreshTimer);
         // A dead runtime must not keep writing more of the answer; the failure

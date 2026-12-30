@@ -106,7 +106,7 @@ async function loadCatalog(cwd: string): Promise<DisplayCatalog> {
     catalogCache = { at: Date.now(), cwd, value };
     return value;
   } finally {
-    probe.kill();
+    await probe.shutdown();
   }
 }
 
@@ -134,7 +134,7 @@ async function listDshSessions(
       ...(options.limit === undefined ? {} : { limit: options.limit }),
     });
   } finally {
-    probe.kill();
+    await probe.shutdown();
   }
 }
 
@@ -244,13 +244,17 @@ class DshConnection implements ProviderConnection {
         return this.#listSessions(input);
       case "session.open":
         return this.#open(input);
-      case "session.prompt":
-        return this.#require(input.sessionId).prompt(input.prompt);
+      case "session.prompt": {
+        const session = this.#require(input.sessionId);
+        await session.ensureRuntime();
+        return session.prompt(input.prompt);
+      }
       case "session.permission":
         this.#require(input.sessionId).resolvePermission(input.permissionId, input.response);
         return;
       case "session.configure": {
         const session = this.#require(input.sessionId);
+        await session.ensureRuntime();
         await session.configure(input.changes);
         this.#emit({ type: "session.config", sessionId: input.sessionId, config: session.configState() });
         this.#emit({ type: "request.completed", requestId: input.requestId });
@@ -365,8 +369,26 @@ class DshConnection implements ProviderConnection {
         process.stderr.write(`[${PROVIDER_ID}] ${line}\n`);
       },
     });
+    if (this.#closed) return;
+    if (this.#sessions.has(sessionId)) throw new Error(`Session already open: ${sessionId}`);
     this.#sessions.set(sessionId, session);
+    try {
+      await this.#initialize(input, session, initialPreset, dshSessionId);
+    } catch (error) {
+      if (this.#sessions.get(sessionId) === session) this.#sessions.delete(sessionId);
+      await session.close();
+      throw error;
+    }
+  }
 
+  async #initialize(
+    input: Extract<ProviderInput, { type: "session.open" }>,
+    session: DshSession,
+    initialPreset: string | undefined,
+    dshSessionId: string,
+  ): Promise<void> {
+    const { sessionId, config } = input;
+    const settings = config.settings ?? {};
     await session.open();
 
     if (config.thinkingOption !== undefined) {
@@ -396,7 +418,7 @@ class DshConnection implements ProviderConnection {
       await session.loadPresets();
       // The agent exists now (loadCommands created it under the preset chosen
       // above), so measuring occupancy cannot race the preset any more.
-      void session.refreshUsage();
+      if (input.history !== "replay") void session.refreshUsage();
     } catch (error) {
       process.stderr.write(`[${PROVIDER_ID}] command catalog failed: ${messageOf(error)}\n`);
     }
@@ -421,8 +443,11 @@ class DshConnection implements ProviderConnection {
       } catch (error) {
         process.stderr.write(`[${PROVIDER_ID}] history replay failed: ${messageOf(error)}\n`);
       }
+      await session.refreshUsage();
+      await session.releaseReplay();
     }
 
+    if (this.#sessions.get(sessionId) !== session) return;
     this.#emit({
       type: "session.opened",
       requestId: input.requestId,

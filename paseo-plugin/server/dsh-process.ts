@@ -7,7 +7,7 @@
  *
  * @module dsh-paseo/server/dsh-process
  */
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync } from "node:fs";
 
 /** Provider/model/thinking route pinned for the life of one process. */
@@ -432,14 +432,29 @@ export class DshProcess {
     } catch {
       /* the child may exit before answering */
     }
-    this.kill();
+    const child = this.#child;
+    if (!child || this.#closed) return;
+    child.stdin.end();
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => { this.kill(); resolve(); }, 1500);
+      child.once("exit", () => { clearTimeout(timer); resolve(); });
+    });
   }
 
   /** Terminate the child without a protocol shutdown. */
   kill(): void {
     this.#closed = true;
-    this.#child?.kill("SIGTERM");
     const child = this.#child;
+    if (process.platform === "win32" && child?.pid && child.exitCode === null && child.signalCode === null) {
+      // Windows shims forward stdio through cmd.exe to a separate runtime.
+      try {
+        execFileSync("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], {
+          windowsHide: true, stdio: "ignore", timeout: 3000,
+        });
+        return;
+      } catch { /* the launcher may already have exited */ }
+    }
+    child?.kill("SIGTERM");
     setTimeout(() => {
       if (child !== undefined && child.exitCode === null && child.signalCode === null) {
         child.kill("SIGKILL");
